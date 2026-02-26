@@ -12,6 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -21,8 +22,6 @@ import logging
 from typing import Any
 
 import numpy as np
-import pinocchio as pin
-import yaml
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.utils import make_cameras_from_configs
@@ -33,6 +32,17 @@ from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnected
 from lerobot_robot_trlc_dk1.motors.DM_Control_Python.DM_CAN import *
 
 logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------
+# Module-level constants
+# ------------------------------------------------------------------
+
+JOINT_NAMES = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"]
+
+TORQUE_LIMITS = {
+    "joint_1": 28.0, "joint_2": 28.0, "joint_3": 28.0,
+    "joint_4": 10.0, "joint_5": 10.0, "joint_6": 10.0,
+}
 
 
 def map_range(x: float, in_min: float, in_max: float, out_min: float, out_max: float) -> float:
@@ -73,6 +83,190 @@ class DK1FollowerConfig(RobotConfig):
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
 
 
+# ------------------------------------------------------------------
+# Controller strategy classes
+# ------------------------------------------------------------------
+
+class JointController(ABC):
+    """Interface for arm joint control strategies."""
+
+    @abstractmethod
+    def configure(self, control: "MotorControl", motors: dict, joint_names: list[str]) -> None:
+        """Switch motor modes, set firmware params, enable motors."""
+
+    @abstractmethod
+    def send(
+        self,
+        control: "MotorControl",
+        motors: dict,
+        joint_names: list[str],
+        goal_pos: dict[str, float],
+        joint_limits: dict,
+    ) -> None:
+        """Send joint commands (not gripper). May modify *goal_pos* in-place (clipping)."""
+
+
+class PosVelController(JointController):
+    """Position + velocity control handled by motor firmware."""
+
+    DM4340_SPEED = 52.5 / 60 * 2 * np.pi  # rad/s (52.5 rpm | 5.49 rad/s)
+
+    def __init__(self, joint_velocity_scaling: float):
+        self.joint_velocity_scaling = joint_velocity_scaling
+
+    def configure(self, control, motors, joint_names):
+        for joint_name in joint_names:
+            control.switchControlMode(motors[joint_name], Control_Type.POS_VEL)
+            control.enable(motors[joint_name])
+
+        for joint in ["joint_1", "joint_2", "joint_3"]:
+            control.change_motor_param(motors[joint], DM_variable.ACC, 10.0)
+            control.change_motor_param(motors[joint], DM_variable.DEC, -10.0)
+            control.change_motor_param(motors[joint], DM_variable.KP_APR, 200)
+            control.change_motor_param(motors[joint], DM_variable.KI_APR, 10)
+
+        control.change_motor_param(motors["gripper"], DM_variable.KP_APR, 100)
+
+    def send(self, control, motors, joint_names, goal_pos, joint_limits):
+        for joint_name in joint_names:
+            if joint_name in joint_limits:
+                goal_pos[joint_name] = np.clip(
+                    goal_pos[joint_name],
+                    joint_limits[joint_name][0],
+                    joint_limits[joint_name][1],
+                )
+            control.control_Pos_Vel(
+                motors[joint_name],
+                goal_pos[joint_name],
+                self.joint_velocity_scaling * self.DM4340_SPEED,
+            )
+
+
+class ImpedanceController(JointController):
+    """MIT mode with PD gains and gravity compensation feedforward."""
+
+    MIT_KP_MAX = 500.0
+    MIT_KD_MAX = 5.0
+
+    def __init__(self, config: DK1FollowerConfig):
+        import pinocchio
+        import yaml
+        self._pin = pinocchio
+        self._yaml = yaml
+
+        self._urdf_path = config.urdf_path
+        self.pin_model = None
+        self.pin_data = None
+        self.params: dict[str, JointImpedanceParams] = self._load_config(config)
+
+    def _load_config(self, config: DK1FollowerConfig) -> dict[str, JointImpedanceParams]:
+        """Load per-joint impedance parameters from YAML or fall back to defaults."""
+        params: dict[str, JointImpedanceParams] = {}
+
+        if config.controller_config_path:
+            yaml_path = Path(config.controller_config_path)
+            if not yaml_path.exists():
+                raise FileNotFoundError(f"Impedance config not found: {yaml_path}")
+
+            with open(yaml_path, "r") as f:
+                yaml_config = self._yaml.safe_load(f)
+
+            for joint_name in JOINT_NAMES:
+                if joint_name in yaml_config.get("joints", {}):
+                    joint_cfg = yaml_config["joints"][joint_name]
+                    default_kp = (
+                        config.default_kp_large
+                        if joint_name in ("joint_1", "joint_2", "joint_3")
+                        else config.default_kp_small
+                    )
+                    params[joint_name] = JointImpedanceParams(
+                        kp=joint_cfg.get("kp", default_kp),
+                        damping_ratio=joint_cfg.get("damping_ratio", config.damping_ratio),
+                    )
+
+            logger.info(f"Loaded impedance config from {yaml_path}")
+
+        # Fill in defaults for any joints not covered by the YAML
+        for joint_name in JOINT_NAMES:
+            if joint_name not in params:
+                kp = (
+                    config.default_kp_large
+                    if joint_name in ("joint_1", "joint_2", "joint_3")
+                    else config.default_kp_small
+                )
+                params[joint_name] = JointImpedanceParams(
+                    kp=kp,
+                    damping_ratio=config.damping_ratio,
+                )
+
+        for joint_name, p in params.items():
+            logger.info(f"{joint_name}: kp={p.kp:.1f}, kd={p.kd:.2f}")
+
+        return params
+
+    def load_pinocchio_model(self, joint_names: list[str]) -> None:
+        """Load URDF into a Pinocchio model."""
+        urdf_path = Path(self._urdf_path)
+        if not urdf_path.exists():
+            raise FileNotFoundError(f"URDF file not found: {urdf_path}")
+
+        self.pin_model = self._pin.buildModelFromUrdf(str(urdf_path))
+        self.pin_data = self.pin_model.createData()
+
+        assert self.pin_model.nq == len(joint_names), (
+            f"URDF has {self.pin_model.nq} DOF but expected {len(joint_names)}"
+        )
+
+        logger.info(f"Loaded Pinocchio model from {urdf_path}")
+        logger.info(f"Model has {self.pin_model.nq} DOF")
+
+        # Print joint ordering for verification
+        logger.info("Pinocchio joint order:")
+        for i, name in enumerate(self.pin_model.names[1:]):  # Skip universe joint
+            logger.info(f"  q[{i}] = {name}")
+
+    def configure(self, control, motors, joint_names):
+        for joint_name in joint_names:
+            control.switchControlMode(motors[joint_name], Control_Type.MIT)
+            control.enable(motors[joint_name])
+
+    def send(self, control, motors, joint_names, goal_pos, joint_limits):
+        # Read cached motor state (populated by get_observation -> refresh_motor_status).
+        # No extra refresh_motor_status calls needed here.
+        q_current = np.zeros(self.pin_model.nq)
+        dq_current = np.zeros(self.pin_model.nq)
+        for i, joint_name in enumerate(joint_names):
+            if i < self.pin_model.nq:
+                q_current[i] = motors[joint_name].getPosition()
+                dq_current[i] = motors[joint_name].getVelocity()
+
+        tau_ff = self._pin.nonLinearEffects(self.pin_model, self.pin_data, q_current, dq_current)
+
+        for i, joint_name in enumerate(joint_names):
+            imp = self.params[joint_name]
+            q_des = goal_pos[joint_name]
+
+            if joint_name in joint_limits:
+                q_des = np.clip(q_des, joint_limits[joint_name][0], joint_limits[joint_name][1])
+
+            kp = min(imp.kp, self.MIT_KP_MAX)
+            kd = min(imp.kd, self.MIT_KD_MAX)
+
+            tau_joint_ff = (
+                np.clip(tau_ff[i], -TORQUE_LIMITS[joint_name], TORQUE_LIMITS[joint_name])
+                if i < len(tau_ff)
+                else 0.0
+            )
+
+            control.controlMIT(motors[joint_name], kp=kp, kd=kd, q=q_des, dq=0.0, tau=tau_joint_ff)
+
+            goal_pos[joint_name] = q_des
+
+
+# ------------------------------------------------------------------
+# DK1 Follower Robot
+# ------------------------------------------------------------------
+
 class DK1Follower(Robot):
     """
     TRLC-DK1 Follower Arm designed by The Robot Learning Company.
@@ -90,22 +284,23 @@ class DK1Follower(Robot):
     config_class = DK1FollowerConfig
     name = "dk1_follower"
 
-    # Motor torque limits (Nm) — used by impedance mode
-    TORQUE_LIMITS = {
-        "joint_1": 28.0,  # DM4340
-        "joint_2": 28.0,
-        "joint_3": 28.0,
-        "joint_4": 10.0,  # DM4310
-        "joint_5": 10.0,
-        "joint_6": 10.0,
-    }
+    TORQUE_LIMITS = TORQUE_LIMITS
 
-    # MIT mode parameter limits (from DM_CAN.py) — used by impedance mode
+    # MIT mode parameter limits (from DM_CAN.py)
     MIT_KP_MAX = 500.0
     MIT_KD_MAX = 5.0
 
     def __init__(self, config: DK1FollowerConfig):
         super().__init__(config)
+
+        if config.controller_type not in ("pos_vel", "joint_impedance"):
+            raise ValueError(
+                f"Invalid controller_type={config.controller_type!r}. "
+                f"Must be 'pos_vel' or 'joint_impedance'."
+            )
+
+        if config.controller_type == "joint_impedance" and not config.urdf_path:
+            raise ValueError("urdf_path is required when controller_type='joint_impedance'")
 
         # Constants for EMIT control
         self.DM4310_TORQUE_CONSTANT = 0.945  # Nm/A
@@ -118,7 +313,6 @@ class DK1Follower(Robot):
         }
 
         self.DM4310_SPEED = 200/60*2*np.pi   # rad/s (200  rpm | 20.94 rad/s)
-        self.DM4340_SPEED = 52.5/60*2*np.pi  # rad/s (52.5 rpm | 5.49  rad/s)
 
         self.config = config
         self.motors = {
@@ -130,7 +324,7 @@ class DK1Follower(Robot):
             "joint_6": Motor(DM_Motor_Type.DM4310, 0x06, 0x16),
             "gripper": Motor(DM_Motor_Type.DM4310, 0x07, 0x17),
         }
-        self.joint_names = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"]
+        self.joint_names = list(JOINT_NAMES)
 
         self.control = None
         self.serial_device = None
@@ -139,88 +333,29 @@ class DK1Follower(Robot):
         self.gripper_open_pos = 0.0
         self.gripper_closed_pos = -4.7
 
-        # Pinocchio model — loaded on connect() when controller_type="joint_impedance"
-        self.pin_model = None
-        self.pin_data = None
-
-        # Per-joint impedance parameters — populated when controller_type="joint_impedance"
-        self.params: dict[str, JointImpedanceParams] = {}
+        # Create controller strategy
         if config.controller_type == "joint_impedance":
-            self.params = self._load_impedance_config()
+            self._controller: JointController = ImpedanceController(config)
+        else:
+            self._controller = PosVelController(config.joint_velocity_scaling)
 
         self.cameras = make_cameras_from_configs(config.cameras)
 
     # ------------------------------------------------------------------
-    # Impedance helpers
+    # Backward-compatibility properties
     # ------------------------------------------------------------------
 
-    def _load_impedance_config(self) -> dict[str, JointImpedanceParams]:
-        """Load per-joint impedance parameters from YAML or fall back to defaults."""
-        params: dict[str, JointImpedanceParams] = {}
+    @property
+    def params(self) -> dict[str, JointImpedanceParams]:
+        if isinstance(self._controller, ImpedanceController):
+            return self._controller.params
+        return {}
 
-        if self.config.controller_config_path:
-            yaml_path = Path(self.config.controller_config_path)
-            if yaml_path.exists():
-                with open(yaml_path, "r") as f:
-                    yaml_config = yaml.safe_load(f)
-
-                for joint_name in self.joint_names:
-                    if joint_name in yaml_config.get("joints", {}):
-                        joint_cfg = yaml_config["joints"][joint_name]
-                        params[joint_name] = JointImpedanceParams(
-                            kp=joint_cfg.get("kp", self.config.default_kp_large),
-                            damping_ratio=joint_cfg.get("damping_ratio", self.config.damping_ratio),
-                        )
-
-                logger.info(f"Loaded impedance config from {yaml_path}")
-
-        # Fill in defaults for any joints not covered by the YAML
-        for joint_name in self.joint_names:
-            if joint_name not in params:
-                kp = (
-                    self.config.default_kp_large
-                    if joint_name in ("joint_1", "joint_2", "joint_3")
-                    else self.config.default_kp_small
-                )
-                params[joint_name] = JointImpedanceParams(
-                    kp=kp,
-                    damping_ratio=self.config.damping_ratio,
-                )
-
-        for joint_name, p in params.items():
-            logger.info(f"{joint_name}: kp={p.kp:.1f}, kd={p.kd:.2f}")
-
-        return params
-
-    def _load_pinocchio_model(self) -> None:
-        """Load URDF into a Pinocchio model."""
-        urdf_path = Path(self.config.urdf_path)
-        if not urdf_path.exists():
-            raise FileNotFoundError(f"URDF file not found: {urdf_path}")
-
-        self.pin_model = pin.buildModelFromUrdf(str(urdf_path))
-        self.pin_data = self.pin_model.createData()
-
-        logger.info(f"Loaded Pinocchio model from {urdf_path}")
-        logger.info(f"Model has {self.pin_model.nq} DOF")
-
-        # Print joint ordering for verification
-        logger.info("Pinocchio joint order:")
-        for i, name in enumerate(self.pin_model.names[1:]):  # Skip universe joint
-            logger.info(f"  q[{i}] = {name}")
-
-    def compute_feedforward_torque(self, q: np.ndarray, dq: np.ndarray) -> np.ndarray:
-        """
-        Compute feedforward torques (gravity + Coriolis + centripetal) using Pinocchio.
-
-        Args:
-            q: Joint positions array matching the Pinocchio model DOF.
-            dq: Joint velocities array matching the Pinocchio model DOF.
-
-        Returns:
-            Feedforward torques (Nm).
-        """
-        return pin.nonLinearEffects(self.pin_model, self.pin_data, q, dq)
+    @property
+    def pin_model(self):
+        if isinstance(self._controller, ImpedanceController):
+            return self._controller.pin_model
+        return None
 
     # ------------------------------------------------------------------
     # LeRobot Robot interface
@@ -252,8 +387,8 @@ class DK1Follower(Robot):
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} already connected")
 
-        if self.config.controller_type == "joint_impedance":
-            self._load_pinocchio_model()
+        if isinstance(self._controller, ImpedanceController):
+            self._controller.load_pinocchio_model(self.joint_names)
 
         self.serial_device = serial.Serial(self.config.port, 921600, timeout=0.5)
         time.sleep(0.5)
@@ -273,6 +408,9 @@ class DK1Follower(Robot):
         pass
 
     def configure(self) -> None:
+        # Motor discovery — addMotor / refresh / read_param for all motors.
+        # Gripper is switched to Torque_Pos and enabled here; arm motors are
+        # delegated to the controller strategy below.
         for key, motor in self.motors.items():
             self.control.addMotor(motor)
 
@@ -282,28 +420,15 @@ class DK1Follower(Robot):
 
             if self.control.read_motor_param(motor, DM_variable.CTRL_MODE) is not None:
                 print(f"{key} ({motor.MotorType.name}) is connected.")
-                print(f"Controller type: {self.config.controller_type}")
 
                 if key == "gripper":
                     self.control.switchControlMode(motor, Control_Type.Torque_Pos)
-                elif self.config.controller_type == "joint_impedance":
-                    self.control.switchControlMode(motor, Control_Type.MIT)
-                else:
-                    self.control.switchControlMode(motor, Control_Type.POS_VEL)
-
-                self.control.enable(motor)
+                    self.control.enable(motor)
             else:
                 raise Exception(f"Unable to read from {key} ({motor.MotorType.name}).")
 
-        # POS_VEL-only: write firmware tuning parameters
-        if self.config.controller_type == "pos_vel":
-            for joint in ["joint_1", "joint_2", "joint_3"]:
-                self.control.change_motor_param(self.motors[joint], DM_variable.ACC, 10.0)
-                self.control.change_motor_param(self.motors[joint], DM_variable.DEC, -10.0)
-                self.control.change_motor_param(self.motors[joint], DM_variable.KP_APR, 200)
-                self.control.change_motor_param(self.motors[joint], DM_variable.KI_APR, 10)
-
-            self.control.change_motor_param(self.motors["gripper"], DM_variable.KP_APR, 100)
+        # Delegate arm motor configuration (mode switch, enable, firmware params)
+        self._controller.configure(self.control, self.motors, self.joint_names)
 
         # Open gripper and set zero position (shared by both modes)
         self.control.switchControlMode(self.motors["gripper"], Control_Type.VEL)
@@ -371,70 +496,8 @@ class DK1Follower(Robot):
 
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
 
-        if self.config.controller_type == "joint_impedance":
-            return self._send_action_impedance(goal_pos)
-        else:
-            return self._send_action_pos_vel(goal_pos)
-
-    def _send_action_pos_vel(self, goal_pos: dict[str, float]) -> dict[str, Any]:
-        """Send position+velocity commands (POS_VEL firmware mode)."""
-        for key, motor in self.motors.items():
-            if key == "gripper":
-                self._send_gripper_action(goal_pos)
-            else:
-                if key in self.JOINT_LIMITS:
-                    goal_pos[key] = np.clip(goal_pos[key], self.JOINT_LIMITS[key][0], self.JOINT_LIMITS[key][1])
-
-                self.control.control_Pos_Vel(
-                    motor, goal_pos[key], self.config.joint_velocity_scaling * self.DM4340_SPEED)
-
-        return {f"{motor}.pos": val for motor, val in goal_pos.items()}
-
-    def _send_action_impedance(self, goal_pos: dict[str, float]) -> dict[str, Any]:
-        """
-        Send MIT impedance commands with dynamics compensation feedforward.
-
-        Control law (at motor driver level):
-            tau = kp * (q_des - q) + kd * (dq_des - dq) + tau_ff
-        where tau_ff includes gravity, Coriolis, and centripetal terms.
-        """
-        # Read current arm state for dynamics computation
-        q_current = np.zeros(self.pin_model.nq)
-        dq_current = np.zeros(self.pin_model.nq)
-        for i, joint_name in enumerate(self.joint_names):
-            self.control.refresh_motor_status(self.motors[joint_name])
-            if i < self.pin_model.nq:
-                q_current[i] = self.motors[joint_name].getPosition()
-                dq_current[i] = self.motors[joint_name].getVelocity()
-
-        tau_ff = self.compute_feedforward_torque(q_current, dq_current)
-
-        # Send commands to all motors
-        for key, motor in self.motors.items():
-            if key == "gripper":
-                self._send_gripper_action(goal_pos)
-            elif key in goal_pos:
-                # MIT impedance control for arm joints
-                i = self.joint_names.index(key)
-                imp = self.params[key]
-
-                q_des = goal_pos[key]
-
-                if key in self.JOINT_LIMITS:
-                    q_des = np.clip(q_des, self.JOINT_LIMITS[key][0], self.JOINT_LIMITS[key][1])
-
-                kp = min(imp.kp, self.MIT_KP_MAX)
-                kd = min(imp.kd, self.MIT_KD_MAX)
-
-                tau_joint_ff = (
-                    np.clip(tau_ff[i], -self.TORQUE_LIMITS[key], self.TORQUE_LIMITS[key])
-                    if i < len(tau_ff)
-                    else 0.0
-                )
-
-                self.control.controlMIT(motor, kp=kp, kd=kd, q=q_des, dq=0.0, tau=tau_joint_ff)
-
-                goal_pos[key] = q_des
+        self._controller.send(self.control, self.motors, self.joint_names, goal_pos, self.JOINT_LIMITS)
+        self._send_gripper_action(goal_pos)
 
         return {f"{motor}.pos": val for motor, val in goal_pos.items()}
 
