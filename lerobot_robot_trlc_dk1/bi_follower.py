@@ -41,7 +41,14 @@ class BiDK1FollowerConfig(RobotConfig):
     disable_torque_on_disconnect: bool = False
     joint_velocity_scaling: float = 0.2
     max_gripper_torque: float = 1.0 # Nm (/0.00875m spur gear radius = 114N gripper force)
+    # Coulomb friction feedforward de-rating (impedance mode). 0.0 disables it.
+    friction_comp_scale: float = 0.6
+    # Static (stiction) friction Fs/Fc ratio. 1.0 = pure Coulomb; >1 adds bump.
+    static_friction_ratio: float = 1.0
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    # Stream live latency/jitter to Rerun (--robot.latency=true). Channels are
+    # port-namespaced, so the two arms stay on separate series.
+    latency: bool = False
 
 
 class BiDK1Follower(Robot):
@@ -62,14 +69,20 @@ class BiDK1Follower(Robot):
             disable_torque_on_disconnect=self.config.disable_torque_on_disconnect,
             joint_velocity_scaling=self.config.joint_velocity_scaling,
             max_gripper_torque=self.config.max_gripper_torque,
+            friction_comp_scale=self.config.friction_comp_scale,
+            static_friction_ratio=self.config.static_friction_ratio,
+            latency=self.config.latency,
         )
         right_arm_config = DK1FollowerConfig(
             port=self.config.right_arm_port,
             disable_torque_on_disconnect=self.config.disable_torque_on_disconnect,
             joint_velocity_scaling=self.config.joint_velocity_scaling,
             max_gripper_torque=self.config.max_gripper_torque,
+            friction_comp_scale=self.config.friction_comp_scale,
+            static_friction_ratio=self.config.static_friction_ratio,
+            latency=self.config.latency,
         )
-        
+
         self.left_arm = DK1Follower(left_arm_config)
         self.right_arm = DK1Follower(right_arm_config)
         self.cameras = make_cameras_from_configs(config.cameras)

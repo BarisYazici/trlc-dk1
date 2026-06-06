@@ -25,6 +25,8 @@ from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.robots import Robot, RobotConfig
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
+from trlc_dk1_control import latency
+
 logger = logging.getLogger(__name__)
 
 JOINT_NAMES = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"]
@@ -54,8 +56,19 @@ class DK1FollowerConfig(RobotConfig):
     control_mode: str = "impedance"
     # Shared
     max_gripper_torque: float = 1.0         # Nm
+    # Coulomb friction feedforward de-rating (impedance mode only). 0.0 disables
+    # friction comp entirely; raise toward 1.0 on the bench until the arm floats
+    # without buzzing. Over-compensation can drive a limit cycle, so tune up from
+    # below.
+    friction_comp_scale: float = 0.6
+    # Static (stiction) friction, Fs/Fc ratio (impedance mode). 1.0 = pure
+    # Coulomb; >1 adds a Stribeck breakaway bump near zero velocity. Raise
+    # cautiously (1.2–1.5) — can drive stick-slip.
+    static_friction_ratio: float = 1.0
     disable_torque_on_disconnect: bool = False
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    # Stream live latency/jitter/camera-freshness to Rerun (--robot.latency=true).
+    latency: bool = False
     # POS_VEL mode only
     joint_velocity_scaling: float = 0.2
 
@@ -80,6 +93,20 @@ class DK1Follower(Robot):
         super().__init__(config)
         self.config = config
         self.cameras = make_cameras_from_configs(config.cameras)
+
+        # Latency channels (no-op unless tracking enabled), namespaced by port.
+        port = config.port.rsplit("/", 1)[-1]
+        self._lat_send = latency.channel(f"{port}/follower/send_action_ms")
+        self._lat_obs = latency.channel(f"{port}/follower/get_observation_ms")
+        self._lat_cam_read = {
+            name: latency.channel(f"{port}/camera/{name}/async_read_ms")
+            for name in self.cameras
+        }
+        self._lat_cam_repeat = {
+            name: latency.channel(f"{port}/camera/{name}/repeated")
+            for name in self.cameras
+        }
+        self._lat_cam_prev: dict[str, Any] = {}
 
         # Impedance mode state
         self._robot = None              # DK1Robot | None
@@ -130,10 +157,17 @@ class DK1Follower(Robot):
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} already connected")
 
+        if self.config.latency:
+            latency.enable()
+        else:
+            latency.maybe_enable_from_env()
+
         if self.config.control_mode == "impedance":
             from trlc_dk1_control import DK1Robot, DK1_DEFAULT_CONFIG
             cfg = DK1_DEFAULT_CONFIG(self.config.port)
             cfg.max_gripper_torque_nm = self.config.max_gripper_torque
+            cfg.friction_comp_scale = self.config.friction_comp_scale
+            cfg.static_friction_ratio = self.config.static_friction_ratio
             self._robot = DK1Robot(cfg)
             self._robot.connect()
         else:
@@ -224,15 +258,39 @@ class DK1Follower(Robot):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
+        t0 = time.monotonic()
         if self.config.control_mode == "impedance":
             obs = self._get_observation_impedance()
         else:
             obs = self._get_observation_pos_vel()
 
         for cam_key, cam in self.cameras.items():
-            obs[cam_key] = cam.async_read()
+            t_cam = time.perf_counter()
+            frame = cam.async_read()
+            self._lat_cam_read[cam_key].record((time.perf_counter() - t_cam) * 1e3, t=t0)
+            self._record_camera_freshness(cam_key, frame, t0)
+            obs[cam_key] = frame
 
+        self._lat_obs.record((time.monotonic() - t0) * 1e3, t=t0)
         return obs
+
+    def _record_camera_freshness(self, cam_key: str, frame: Any, t: float) -> None:
+        """Flag whether async_read returned the same frame as last time (stale).
+
+        Cheap heuristic: compare a strided sample of the frame against the
+        previous one.  1.0 = repeated/stale frame, 0.0 = fresh.  Skipped (no-op)
+        when tracking is disabled to avoid the sampling cost on the hot path.
+        """
+        if not latency.enabled():
+            return
+        try:
+            sample = np.ascontiguousarray(frame[::16, ::16]) if hasattr(frame, "shape") else frame
+            prev = self._lat_cam_prev.get(cam_key)
+            repeated = prev is not None and np.array_equal(sample, prev)
+            self._lat_cam_repeat[cam_key].record(1.0 if repeated else 0.0, t=t)
+            self._lat_cam_prev[cam_key] = sample
+        except Exception:  # noqa: BLE001 — freshness check must never break teleop
+            pass
 
     def _get_observation_impedance(self) -> dict[str, Any]:
         state = self._robot.get_joint_state()
@@ -259,13 +317,16 @@ class DK1Follower(Robot):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
+        t0 = time.monotonic()
         if self.config.control_mode == "impedance":
             q_des = np.array([action[f"{j}.pos"] for j in JOINT_NAMES])
             self._robot.command_joint_pos(q_des)
             self._robot.command_gripper(float(action["gripper.pos"]))
-            return action
+            result = action
         else:
-            return self._send_action_pos_vel(action)
+            result = self._send_action_pos_vel(action)
+        self._lat_send.record((time.monotonic() - t0) * 1e3, t=t0)
+        return result
 
     def _send_action_pos_vel(self, action: dict[str, Any]) -> dict[str, Any]:
         goal_pos = {

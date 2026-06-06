@@ -25,6 +25,8 @@ from lerobot.motors.dynamixel import (
     OperatingMode,
 )
 
+from trlc_dk1_control import latency
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,8 +36,10 @@ class DK1LeaderConfig(TeleoperatorConfig):
     port: str
     gripper_open_pos: int = 2280
     gripper_closed_pos: int = 1670
-    
-    
+    # Stream live latency/jitter to Rerun (--teleop.latency=true).
+    latency: bool = False
+
+
 class DK1Leader(Teleoperator):
     config_class = DK1LeaderConfig
     name = "dk1_leader"
@@ -43,6 +47,10 @@ class DK1Leader(Teleoperator):
     def __init__(self, config: DK1LeaderConfig):
         super().__init__(config)
         self.config = config
+        port = config.port.rsplit("/", 1)[-1]
+        self._lat_get_action = latency.channel(f"{port}/leader/get_action_ms")
+        self._lat_teleop = latency.channel(f"{port}/loop/teleop_ms")
+        self._lat_prev_call: float | None = None
         self.bus = DynamixelMotorsBus(
             port=self.config.port,
             motors={
@@ -74,7 +82,12 @@ class DK1Leader(Teleoperator):
 
         self.bus.connect()
         self.configure()
-        
+
+        if self.config.latency:
+            latency.enable()
+        else:
+            latency.maybe_enable_from_env()
+
         logger.info(f"{self} connected.")
 
     @property
@@ -105,16 +118,24 @@ class DK1Leader(Teleoperator):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
+        # get_action is called once per outer teleop iteration, so the gap
+        # between consecutive calls is the achieved teleop loop period.
+        now = time.monotonic()
+        if self._lat_prev_call is not None:
+            self._lat_teleop.record((now - self._lat_prev_call) * 1e3, t=now)
+        self._lat_prev_call = now
+
         start = time.perf_counter()
-        
+
         action = self.bus.sync_read(normalize=False, data_name="Present_Position")
         action = {f"{motor}.pos": (val/4096*2*np.pi-np.pi) if motor != "gripper" else val for motor, val in action.items()}
-        
+
         # # Normalize gripper position between 1 (closed) and 0 (open)
         gripper_range = self.config.gripper_open_pos - self.config.gripper_closed_pos
         action["gripper.pos"] = 1 - (action["gripper.pos"] - self.config.gripper_closed_pos) / gripper_range
-        
+
         dt_ms = (time.perf_counter() - start) * 1e3
+        self._lat_get_action.record(dt_ms, t=now)
         logger.debug(f"{self} read action: {dt_ms:.1f}ms")
         return action
 

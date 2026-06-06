@@ -27,8 +27,11 @@ import time
 import numpy as np
 
 from .config import DK1RobotConfig, DK1_DEFAULT_CONFIG, DM4310_DQ_MAX
+from .friction import friction_comp
 from .gravity_comp import GravityCompensator, NoGravityComp
+from .safety import joint_limit_barrier
 from .motor_chain import DK1MotorChain
+from . import latency
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,10 @@ class DK1Robot:
 
     def connect(self) -> None:
         """Start motor chain and server thread. Blocks until motors are ready."""
+        # Enable live latency tracking if DK1_LATENCY is set (standalone path;
+        # the LeRobot wrapper may also enable it via a config flag before this).
+        latency.maybe_enable_from_env()
+
         self._motor_chain.start()
 
         # Initialise desired position to current measured position (no startup jump)
@@ -175,8 +182,17 @@ class DK1Robot:
         loop_count = 0
         last_log = time.monotonic()
 
+        port = cfg.serial_port.rsplit("/", 1)[-1]
+        ch_period = latency.channel(f"{port}/server/period_ms")
+        ch_loop = latency.channel(f"{port}/server/loop_ms")
+        ch_compute = latency.channel(f"{port}/server/compute_ms")
+        prev_start: float | None = None
+
         while self._server_running:
             t_start = time.monotonic()
+            if prev_start is not None:
+                ch_period.record((t_start - prev_start) * 1e3, t=t_start)
+            prev_start = t_start
 
             pos, vel, torque = self._motor_chain.get_state()
 
@@ -196,9 +212,36 @@ class DK1Robot:
                     self._q_des = q_des
 
             # ------------------------------------------------------------------
-            # Gravity compensation
+            # Feedforward torque = gravity compensation + Coulomb friction comp
             # ------------------------------------------------------------------
+            t_compute = time.perf_counter()
             tau_ff = self._grav_comp.compute(pos[:6]) * cfg.gravity_comp_scale
+            # Friction comp uses *measured* velocity (for tracking/backdrivability;
+            # dq_des is zero in this stack). Static model, not an observer.
+            tau_ff = tau_ff + friction_comp(
+                vel[:6],
+                cfg.coulomb_friction,
+                cfg.friction_comp_scale,
+                cfg.friction_vel_threshold,
+                cfg.static_friction_ratio,
+                cfg.stribeck_vel,
+            )
+            # Joint-limit virtual wall — the only limit protection when kp=0
+            # (float mode). Gated by config (off in teleop). Kept separate so it
+            # can survive over-current damping below.
+            if cfg.joint_limit_wall_enabled:
+                tau_wall = joint_limit_barrier(
+                    pos[:6],
+                    vel[:6],
+                    cfg.joint_pos_limits,
+                    cfg.joint_limit_margin,
+                    cfg.joint_limit_kp,
+                    cfg.joint_limit_kd,
+                )
+            else:
+                tau_wall = np.zeros(6)
+            tau_ff = tau_ff + tau_wall
+            ch_compute.record((time.perf_counter() - t_compute) * 1e3, t=t_start)
 
             # ------------------------------------------------------------------
             # Safety: joint position clamping (with buffer)
@@ -232,10 +275,15 @@ class DK1Robot:
             else:
                 self._overcurrent_count = max(0, self._overcurrent_count - 1)
 
-            # In damping mode: zero stiffness, zero feedforward — only kd damping
+            # In damping mode: zero stiffness, drop gravity/friction feedforward —
+            # but KEEP the joint-limit wall, otherwise an over-current event (e.g.
+            # forcing a joint into its limit) would disable the very thing holding
+            # it inside, and the joint would slide past the limit.
             if damping:
                 kp = np.zeros(6)
-                tau_ff_safe = np.zeros(6)
+                tau_ff_safe = np.clip(
+                    tau_wall, -cfg.joint_torque_limits, cfg.joint_torque_limits
+                )
                 # Hold current position as target to prevent drift when exiting damping
                 q_des_safe = pos[:6].copy()
             else:
@@ -267,6 +315,7 @@ class DK1Robot:
             # Maintain period + periodic logging
             # ------------------------------------------------------------------
             elapsed = time.monotonic() - t_start
+            ch_loop.record(elapsed * 1e3, t=t_start)
             sleep_time = period - elapsed
             if sleep_time > 0:
                 time.sleep(sleep_time)

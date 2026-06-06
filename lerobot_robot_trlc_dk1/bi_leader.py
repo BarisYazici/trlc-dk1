@@ -28,8 +28,10 @@ class BiDK1LeaderConfig(TeleoperatorConfig):
     right_arm_port: str
     gripper_open_pos: int = 2280
     gripper_closed_pos: int = 1670
-    
-    
+    # Stream live latency/jitter to Rerun (--teleop.latency=true).
+    latency: bool = False
+
+
 class BiDK1Leader(Teleoperator):
     config_class = BiDK1LeaderConfig
     name = "bi_dk1_leader"
@@ -42,11 +44,13 @@ class BiDK1Leader(Teleoperator):
             port=self.config.left_arm_port,
             gripper_open_pos=self.config.gripper_open_pos,
             gripper_closed_pos=self.config.gripper_closed_pos,
+            latency=self.config.latency,
         )
         right_arm_config = DK1LeaderConfig(
             port=self.config.right_arm_port,
             gripper_open_pos=self.config.gripper_open_pos,
             gripper_closed_pos=self.config.gripper_closed_pos,
+            latency=self.config.latency,
         )
         
         self.left_arm = DK1Leader(left_arm_config)

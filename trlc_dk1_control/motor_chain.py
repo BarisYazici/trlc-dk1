@@ -36,6 +36,7 @@ from DM_CAN import (  # noqa: E402
 )
 
 from .config import DK1RobotConfig, DM4310_DQ_MAX
+from . import latency
 
 logger = logging.getLogger(__name__)
 
@@ -253,8 +254,19 @@ class DK1MotorChain:
         period = 1.0 / self._config.motor_thread_hz
         arm_names = [f"joint_{i}" for i in range(1, 7)]
 
+        # Latency channels (no-op unless tracking enabled). Namespaced by port so
+        # the bimanual case keeps the two arms on separate series.
+        port = self._config.serial_port.rsplit("/", 1)[-1]
+        ch_period = latency.channel(f"{port}/motor/period_ms")
+        ch_loop = latency.channel(f"{port}/motor/loop_ms")
+        ch_serial = latency.channel(f"{port}/motor/serial_ms")
+        prev_start: float | None = None
+
         while self._running:
             t_start = time.monotonic()
+            if prev_start is not None:
+                ch_period.record((t_start - prev_start) * 1e3, t=t_start)
+            prev_start = t_start
 
             # Snapshot commands under lock
             with self._lock:
@@ -268,6 +280,7 @@ class DK1MotorChain:
                 g_i_des = self._gripper_i_des
 
             # Send MIT commands to arm joints and read feedback
+            t_serial = time.perf_counter()
             for i, name in enumerate(arm_names):
                 motor = self._motors[name]
                 self._control.controlMIT(
@@ -300,6 +313,7 @@ class DK1MotorChain:
             new_pos[6] = gm.getPosition()
             new_vel[6] = gm.getVelocity()
             new_torque[6] = gm.getTorque()
+            ch_serial.record((time.perf_counter() - t_serial) * 1e3, t=t_start)
 
             # Update shared state buffer
             with self._lock:
@@ -310,6 +324,7 @@ class DK1MotorChain:
             # Maintain loop period — sleep most of the time, busywait the tail
             # for precision (time.sleep has ~1-2 ms granularity on macOS)
             elapsed = time.monotonic() - t_start
+            ch_loop.record(elapsed * 1e3, t=t_start)
             sleep_time = period - elapsed
             if sleep_time > 0.001:
                 time.sleep(sleep_time - 0.001)
